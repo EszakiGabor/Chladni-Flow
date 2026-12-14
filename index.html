@@ -1,0 +1,1737 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>AUREYA — CHLADNI FOLYÓ</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;user-select:none;}
+  body{background:#000;min-height:100vh;display:flex;justify-content:center;align-items:center;font-family:'Courier New',monospace;overflow:hidden;position:fixed;width:100%;height:100%;}
+  .frame{width:min(405px, 100vw, calc(100dvh * 9 / 16));aspect-ratio:9/16;container-type:inline-size;background:#000;position:relative;margin:auto;overflow:hidden;box-shadow:0 0 0 2px #0ff,0 0 20px rgba(0,255,255,0.3);border-radius:20px;}
+  .water-overlay{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:20;background:radial-gradient(circle at center,rgba(0,255,255,0.03) 0%,rgba(0,0,0,0) 70%);}
+  .scanlines{position:absolute;top:0;left:0;width:100%;height:100%;background:repeating-linear-gradient(0deg,rgba(0,255,255,0.04) 0px,rgba(0,255,255,0.04) 1px,transparent 1px,transparent 3px);pointer-events:none;z-index:21;animation:scanFlow 8s linear infinite;}
+  @keyframes scanFlow{0%{transform:translateY(0);}100%{transform:translateY(6px);}}
+  .vignette{position:absolute;top:0;left:0;width:100%;height:100%;box-shadow:inset 0 0 120px rgba(0,0,0,0.85);pointer-events:none;z-index:22;}
+  #canvas{width:100%;height:100%;font-family:'Courier New',monospace;font-size:11px;font-size:2.716049cqw;line-height:1.2;background:#000;color:#0ff;overflow:hidden;display:block;padding:8px;padding:1.975309cqw;box-sizing:border-box;}
+  .info-panel{position:absolute;top:10px;right:10px;background:rgba(0,0,0,0.7);border:1px solid #0ff;padding:5px 8px;font-size:7px;color:#0ff;z-index:40;font-family:monospace;border-radius:8px;text-align:right;}
+  .track-name{position:absolute;top:10px;left:10px;background:rgba(0,0,0,0.7);border:1px solid #0ff;padding:5px 8px;font-size:7px;color:#0ff;z-index:40;border-radius:8px;}
+  .controls{position:absolute;bottom:15px;left:10px;right:10px;display:flex;gap:8px;background:rgba(0,0,0,0.85);padding:6px;border:1px solid #0ff;z-index:250;border-radius:10px;backdrop-filter:blur(4px);}
+  button,label{background:#000;border:1px solid #0ff;color:#0ff;padding:5px 8px;cursor:pointer;font-family:monospace;font-size:9px;border-radius:5px;flex:1;text-align:center;}
+  button:hover,label:hover{background:#0ff;color:#000;}
+  input[type="file"]{display:none;}
+
+</style>
+</head>
+<body>
+<div class="frame">
+  <div id="canvas"><span style="color:#0ff">⚡ CHLADNI FOLYÓ ⚡
+
+LOAD YOUR MP3</span></div>
+  <div class="water-overlay"></div>
+  <div class="scanlines"></div>
+  <div class="vignette"></div>
+  <div class="controls">
+    <label for="audio-file">🎵 MP3</label>
+    <input type="file" id="audio-file" accept="audio/*">
+    <button id="play-btn" disabled>▶ PLAY</button>
+    <button id="reset-btn">🌀 RESET</button>
+  </div>
+  <div class="track-name" id="trackName">🌊 CHLADNI</div>
+  <div class="info-panel" id="infoPanel">
+    <div id="freqInfo">⚡ 0 Hz</div>
+    <div id="nodeInfo">🌀 CSOMÓ: 0</div>
+  </div>
+</div>
+<audio id="audio" loop></audio>
+
+<script>
+
+const W=59,H=48,N=W*H,DT=1/60;
+const canvas=document.getElementById('canvas'), audioEl=document.getElementById('audio');
+const freqInfo=document.getElementById('freqInfo'),nodeInfoDiv=document.getElementById('nodeInfo');
+const trackName=document.getElementById('trackName'),playBtn=document.getElementById('play-btn');
+let field=Array.from({length:H},()=>Array(W).fill(0));
+let currentFreq=0,nodeCount=0,flowPhase=0,beat=0,lastEnergy=0,simTime=0,tick=0;
+const clamp=(v,lo=0,hi=1)=>Math.min(hi,Math.max(lo,v));
+function gate(v,lo,hi){const x=clamp((v-lo)/(hi-lo));return x*x*(3-2*x);}
+const audioFeatures={bass:0,mid:0,high:0,energy:0,flux:0,onset:0,beatPulse:0,sustain:0,dynamics:0};
+const weights={};
+const velX=new Float32Array(N),velY=new Float32Array(N),crystal=new Float32Array(N);
+/**
+ * FoldCell Law — Strange Attractor
+ * ==================================
+ * Kaotikus attraktor mező.
+ *
+ * Clifford attraktor:
+ *   x' = sin(a·y) + c·cos(a·x)
+ *   y' = sin(b·x) + d·cos(b·y)
+ *
+ * A kaotikus pálya adja a fázist → FoldCell szektorok.
+ * Kis paraméter változás → teljesen más mintázat.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   a, b, c, d  — attraktor paraméterek
+ *                 default: Clifford klasszikus értékek
+ *   type        — "clifford" | "dejong" | "lorenz"
+ *   speed       — animáció sebesség
+ *   audioMorph  — ha true, bass modulálja az a paramétert
+ */
+
+const law_attractor = {
+
+  name: "attractor",
+
+  defaults: {
+    a:          -1.7,
+    b:           1.8,
+    c:          -1.9,
+    d:          -0.4,
+    type:       "clifford",
+    speed:       1.0,
+    iterations:  8,      // iterációk száma (mélyebb = komplexebb)
+    audioMorph:  true,   // bass modulálja az attraktor formát
+  },
+
+  // ── CLIFFORD ATTRAKTOR ────────────────────────────────────
+  _clifford(x, y, a, b, c, d) {
+    return {
+      x: Math.sin(a * y) + c * Math.cos(a * x),
+      y: Math.sin(b * x) + d * Math.cos(b * y),
+    }
+  },
+
+  // ── DE JONG ATTRAKTOR ─────────────────────────────────────
+  _dejong(x, y, a, b, c, d) {
+    return {
+      x: Math.sin(a * y) - Math.cos(b * x),
+      y: Math.sin(c * x) - Math.cos(d * y),
+    }
+  },
+
+  // ── PETER DE JONG VARIÁNS ─────────────────────────────────
+  _hopalong(x, y, a, b, c) {
+    const sign = x >= 0 ? 1 : -1
+    return {
+      x: y - sign * Math.sqrt(Math.abs(b * x - c)),
+      y: a - x,
+    }
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    let a = p.a
+    const b = p.b
+    const c = p.c
+    const d = p.d
+    const speed = p.speed
+    const iters = Math.round(Math.max(1, Math.min(12, p.iterations)))
+
+    // Normalizált koordináta → attraktor tér (-2..2)
+    let x = (nx - 0.5) * 4
+    let y = (ny - 0.5) * 4
+
+    // Lassú időbeli drift — az attraktor "lélegzik"
+    const drift = t * speed * 0.15
+
+    // Audio morph — bass modulálja az 'a' paramétert
+    // (ezt kívülről is lehet állítani params.a-val)
+    a = a + Math.sin(drift * 0.7) * 0.3
+
+    // Attraktor iteráció
+    for (let i = 0; i < iters; i++) {
+      let next
+      if (p.type === "dejong") {
+        next = this._dejong(x, y, a, b, c, d)
+      } else {
+        next = this._clifford(x, y, a, b, c, d)
+      }
+      x = next.x
+      y = next.y
+    }
+
+    // Attraktor kimenet → egységvektor
+    const len = Math.hypot(x, y)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    // Időbeli rotáció — az egész mező lassan forog
+    const rot   = drift * 0.5
+    const cosR  = Math.cos(rot)
+    const sinR  = Math.sin(rot)
+    const vx_r  = (x / len) * cosR - (y / len) * sinR
+    const vy_r  = (x / len) * sinR + (y / len) * cosR
+
+    return {
+      vx: vx_r,
+      vy: vy_r,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Claude Neural
+ * =============================
+ * Neurális tüzelés / áramköri impulzus mező.
+ *
+ * Mint egy alaplap áramköre vagy neurális hálózat —
+ * impulzusok indulnak el pontokból, végigfutnak a
+ * frame és diagonál vonalakon, elágaznak, elhalnak.
+ *
+ * Nem folyamatos mező — diszkrét kisülési hullámok.
+ * Beat-re tüzel. Bass vezérli a sebességet.
+ * High vezérli az elágazások számát.
+ *
+ * Ez Claude és Seza közös munkájának utolsó law-ja.
+ * 2026. március — FoldCell Engine v1
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   pulseCount  — egyidejű impulzusok száma, default: 4
+ *   speed       — impulzus terjedési sebesség, default: 1.0
+ *   decay       — elhalás sebessége (0..1), default: 0.3
+ *   branchAngle — elágazás szöge (radián), default: PI/4
+ *   frameMode   — frame mentén vagy átlón fut, default: true
+ */
+
+const law_claude_neural = {
+
+  name: "claude_neural",
+
+  defaults: {
+    pulseCount:  4,
+    speed:       1.0,
+    decay:       0.3,
+    branchAngle: Math.PI / 4,
+    frameMode:   true,
+  },
+
+  // ── IMPULZUS ÁLLAPOT ──────────────────────────────────────
+  // Minden impulzus: origó + irány + fázis + élettartam
+  _pulses: null,
+  _lastT:  -999,
+  _serial: 0,
+
+  _initPulses(count) {
+    this._pulses = []
+    for (let i = 0; i < count; i++) {
+      this._pulses.push(this._newPulse(i, count))
+    }
+  },
+
+  _newPulse(i,count) {
+    const n=this._serial++, a=this._audio||{}, phase=(i/count)*Math.PI*2;
+    const edge=(i+n+Math.floor((a.mid||0)*4))%4;
+    const offset=.1+.8*(.5+.5*Math.sin(phase+n*.9+(a.high||0)*Math.PI));
+    const origins=[[offset,0,Math.PI/2],[1,offset,Math.PI],[offset,1,Math.PI*1.5],[0,offset,0]];
+    const [ox,oy,angle]=origins[edge];
+    return {ox,oy,angle:angle+Math.sin(phase+(a.bass||0)*Math.PI)*Math.PI/6,phase,life:0,speed:.6+(a.bass||0)*.8,branch:(a.high||0)>.12};
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p     = { ...this.defaults, ...params }
+    this._audio=p.audioData||{};
+    const count = Math.round(Math.max(1, Math.min(6, p.pulseCount)))
+
+    // Inicializálás
+    if (!this._pulses || this._pulses.length !== count) {
+      this._initPulses(count)
+    }
+
+    // Impulzusok frissítése (időlépés)
+    const dt = Math.max(0, t - this._lastT)
+    if (dt > 0 && dt < 0.5) {
+      for (const pulse of this._pulses) {
+        pulse.life += dt * p.speed * pulse.speed * 0.8
+        if (pulse.life > 1.0) {
+          // Új impulzus indul
+          const idx = this._pulses.indexOf(pulse)
+          this._pulses[idx] = this._newPulse(idx, count)
+        }
+      }
+    }
+    this._lastT = t
+
+    // ── VEKTORMEZŐ SZÁMÍTÁS ───────────────────────────────────
+    // Minden impulzus egy "hullámfrontot" hoz létre
+    // A pont a hullámfronttól való távolsága adja az erőt
+
+    let vx = 0
+    let vy = 0
+    let totalWeight = 0
+
+    for (const pulse of this._pulses) {
+      // Impulzus aktuális pozíciója
+      const px = pulse.ox + Math.cos(pulse.angle) * pulse.life * 1.5
+      const py = pulse.oy + Math.sin(pulse.angle) * pulse.life * 1.5
+
+      // Pont távolsága az impulzustól
+      const dx   = nx - px
+      const dy   = ny - py
+      const dist = Math.sqrt(dx*dx + dy*dy) + 0.001
+
+      // Impulzus "sugara" — a hullámfront vastagsága
+      const radius = 0.08 + pulse.life * 0.04
+      const wave   = Math.exp(-((dist - radius) ** 2) / 0.02)
+
+      // Impulzus iránya
+      const dirX = Math.cos(pulse.angle)
+      const dirY = Math.sin(pulse.angle)
+
+      // Elágazó komponens — merőleges eltérés
+      const perpX = -dirY
+      const perpY =  dirX
+      const branchFactor = pulse.branch
+        ? Math.sin(pulse.life * Math.PI * 3 + pulse.phase) * 0.4
+        : 0
+
+      // Elhalás — az impulzus vége felé gyengül
+      const decay = Math.sin(pulse.life * Math.PI) * (1 - p.decay * pulse.life)
+
+      const weight = wave * decay * Math.max(0, 1 - dist * 3)
+
+      vx += (dirX + perpX * branchFactor) * weight
+      vy += (dirY + perpY * branchFactor) * weight
+      totalWeight += weight
+    }
+
+    // Ha nincs közelben impulzus → alapértelmezett irány
+    if (totalWeight < 1e-6) {
+      // Lassú háttér drift
+      const bg = t * p.speed * 0.1
+      return {
+        vx: 0,
+        vy: 0,
+      }
+    }
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx / len,
+      vy: vy / len,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Fluid
+ * ====================
+ * Folyékony, organikus áramlás mező.
+ *
+ * Több szinuszos réteg összeadásával szimulálja
+ * a folyadék áramlást — Perlin noise-szerű, de
+ * tisztán matematikai, nincs külső függőség.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   speed      — áramlás sebessége, default: 1.0
+ *   scale      — mező léptéke (kisebb = nagyobb struktúrák), default: 3.0
+ *   octaves    — rétegek száma (1..4), default: 3
+ *   turbulence — zaj erőssége (0..1), default: 0.5
+ *   curl       — curl noise erőssége (0..1), default: 0.8
+ *               0 = irrotációs, 1 = erős forgó áramlás
+ */
+
+const law_fluid = {
+
+  name: "fluid",
+
+  defaults: {
+    speed:      1.0,
+    scale:      3.0,
+    octaves:    3,
+    turbulence: 0.5,
+    curl:       0.8,
+  },
+
+  // ── BELSŐ SEGÉDFÜGGVÉNY: smooth noise ─────────────────────────
+  // Tisztán matematikai, több sin/cos réteg összege
+  // → közelíti a Perlin noise karakterét
+
+  _noise(x, y, t) {
+    const a = Math.sin(x * 1.7 + y * 0.9 + t * 0.3) * 0.5
+    const b = Math.sin(x * 0.8 - y * 1.3 + t * 0.7) * 0.3
+    const c = Math.sin(x * 2.3 + y * 1.7 - t * 0.5) * 0.15
+    const d = Math.cos(x * 1.1 - y * 2.1 + t * 0.4) * 0.05
+    return a + b + c + d
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const speed      = p.speed
+    const scale      = Math.max(0.1, p.scale)
+    const octaves    = Math.round(Math.max(1, Math.min(4, p.octaves)))
+    const turbulence = Math.max(0, Math.min(1, p.turbulence))
+    const curl       = Math.max(0, Math.min(1, p.curl))
+
+    // eps scale-hez kötve → minden skálán stabil gradiens
+    const eps = 0.01 / scale
+
+    // flow drift — lassan sodródó koordináta
+    const tx = nx * scale + Math.sin(t * 0.2) * 0.3
+    const ty = ny * scale + Math.cos(t * 0.2) * 0.3
+    const tt = t  * speed
+
+    // oktáv súly konstans
+    const persistence = 0.6
+
+    // ── CURL NOISE ALAPJA ──────────────────────────────────────────
+    //
+    // Curl noise: a potential field gradienséből számolt forgásmentes mező.
+    // F(x,y) = ( ∂φ/∂y, -∂φ/∂x )
+    // Ez biztosítja az organikus, összefüggő áramlást.
+
+    
+
+    let vx = 0
+    let vy = 0
+    let weight = 1.0
+    let totalWeight = 0
+
+    for (let oct = 0; oct < octaves; oct++) {
+
+      const freq = Math.pow(2, oct)
+      const amp  = 1 / freq
+
+      const ox = tx * freq
+      const oy = ty * freq
+      const ot = tt * (1 + oct * 0.3)
+
+      // numerikus gradiens a potential fieldhez
+      const phi_py = this._noise(ox,       oy + eps, ot)
+      const phi_my = this._noise(ox,       oy - eps, ot)
+      const phi_px = this._noise(ox + eps, oy,       ot)
+      const phi_mx = this._noise(ox - eps, oy,       ot)
+
+      // curl: ( dφ/dy, -dφ/dx )
+      const curlX =  (phi_py - phi_my) / (2 * eps)
+      const curlY = -(phi_px - phi_mx) / (2 * eps)
+
+      // turbulencia: messze lévő offset → kevésbé korrelált
+      const noiseX = this._noise(ox + 13.1, oy + 7.7,  ot)
+      const noiseY = this._noise(ox -  9.4, oy + 3.3,  ot)
+
+      // curl + turbulencia keverése
+      const fx = curlX * curl + noiseX * turbulence
+      const fy = curlY * curl + noiseY * turbulence
+
+      vx += fx * amp * weight
+      vy += fy * amp * weight
+
+      totalWeight += amp * weight
+      weight *= persistence
+    }
+
+    // normalizálás
+    if (totalWeight > 0) {
+      vx /= totalWeight
+      vy /= totalWeight
+    }
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx,
+      vy: vy
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Fractal Vortex
+ * ==============================
+ * F-Skála alapú fraktális vortex törvény.
+ * Északi Gábor axiomája alapján: 2026
+ *
+ * Alapelv:
+ *   Struktura(λr) = λᴰ · Struktura(r)
+ *   → ugyanaz a törvény minden F-szinten, csak λ-val skálázva
+ *
+ * F-szintek:
+ *   F-1 → kis gyors vortex  (λ=0.25, speed×4, energy×4)
+ *   F0  → alap referencia   (λ=1.0,  speed×1, energy×1)
+ *   F1  → nagy lassú vortex (λ=4.0,  speed×0.25, energy×0.25)
+ *
+ * Stabilitási sugár: r_eq = (GM/ω²)^(1/3)
+ * → minden F-szintnek saját egyensúlyi gyűrűje van
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   levels      — aktív F-szintek száma (1..3), default: 3
+ *   strength    — alap erősség, default: 1.0
+ *   tightness   — befelé szívás (0..1), default: 0.25
+ *   speed       — F0 alap sebesség, default: 1.0
+ *   fractalD    — fraktál dimenzió (skálahatás), default: 1.5
+ *   audioData   — { bass, mid, high, beatPulse }
+ */
+
+const law_fractal_vortex = {
+
+  name: "fractal_vortex",
+
+  defaults: {
+    levels:   3,
+    strength: 1.0,
+    tightness:0.25,
+    speed:    1.0,
+    fractalD: 1.5,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+    const { bass=0, mid=0, high=0, beatPulse=0 } = p.audioData || {}
+
+    // ── F-SZINT DEFINÍCIÓK ─────────────────────────
+    // λ = hullámhossz skála
+    // speed_factor = c/λ → kisebb λ = gyorsabb
+    // energy = h*c/λ → kisebb λ = több energia
+    // r_eq = stabilitási sugár = (GM/ω²)^(1/3)
+    const fLevels = [
+      // F-1: kis gyors vortex — high freq audio hajtja
+      {
+        lambda:  0.25,
+        speedF:  4.0,
+        energyF: 4.0,
+        cx: 0.5 + Math.cos(t * 4.0 + 0.0) * 0.18,
+        cy: 0.5 + Math.sin(t * 4.0 + 0.0) * 0.18,
+        dir: 1,
+        audioMod: 1 + high * 2.0 + beatPulse * 1.5,
+        rEq: 0.12,   // kis stabilitási gyűrű
+      },
+      // F0: alap referencia — mid freq
+      {
+        lambda:  1.0,
+        speedF:  1.0,
+        energyF: 1.0,
+        cx: 0.5,
+        cy: 0.5,
+        dir: -1,
+        audioMod: 1 + mid * 1.2,
+        rEq: 0.28,   // közepes stabilitási gyűrű
+      },
+      // F1: nagy lassú vortex — bass hajtja
+      {
+        lambda:  4.0,
+        speedF:  0.25,
+        energyF: 0.25,
+        cx: 0.5 + Math.cos(t * 0.25 + Math.PI) * 0.08,
+        cy: 0.5 + Math.sin(t * 0.25 + Math.PI) * 0.08,
+        dir: 1,
+        audioMod: 1 + bass * 1.8,
+        rEq: 0.42,   // nagy stabilitási gyűrű
+      },
+    ]
+
+    const activeCount = Math.min(3, Math.max(1, Math.round(p.levels)))
+
+    let totalVx = 0
+    let totalVy = 0
+    let totalW  = 0
+
+    for(let fi = 0; fi < activeCount; fi++) {
+      const fl = fLevels[fi]
+
+      const dx   = nx - fl.cx
+      const dy   = ny - fl.cy
+      const dist = Math.hypot(dx, dy) + 1e-6
+
+      // ── SKÁLAINVARIANCIA ────────────────────────
+      // Struktura(λr) = λᴰ · Struktura(r)
+      // Az erő a fraktál dimenzió szerint skálázódik
+      const scaledDist = dist / fl.lambda
+      const scaleWeight = Math.pow(fl.lambda, -p.fractalD)
+
+      // ── STABILITÁSI SUGÁR HATÁS ─────────────────
+      // r_eq közelében a vortex a legerősebb
+      // távolabb gyengül (toroidális réteg)
+      const rDiff    = dist - fl.rEq
+      const toroid   = Math.exp(-rDiff * rDiff / (fl.rEq * fl.rEq * 0.8))
+      const falloff  = toroid * (1 / (1 + scaledDist * 2))
+
+      // ── VORTEX VEKTOR ───────────────────────────
+      // tangenciális (forgás) + radiális (szívás)
+      const tx = -dy / dist * fl.dir
+      const ty =  dx / dist * fl.dir
+      const rx = -dx / dist
+      const ry = -dy / dist
+
+      const vx = tx * (1 - p.tightness) + rx * p.tightness
+      const vy = ty * (1 - p.tightness) + ry * p.tightness
+
+      // ── IDŐFÜGGŐ MODULÁCIÓ ──────────────────────
+      // kisebb F-szint = gyorsabb oszcilláció
+      const timePhase = Math.sin(t * p.speed * fl.speedF + scaledDist * 6.28)
+      const timeMod   = 0.85 + timePhase * 0.15
+
+      // ── SÚLY ────────────────────────────────────
+      // energia × audio × skála × toroid
+      const weight = fl.energyF * fl.audioMod * scaleWeight * falloff * timeMod * p.strength
+
+      totalVx += vx * weight
+      totalVy += vy * weight
+      totalW  += Math.abs(weight)
+    }
+
+    if(totalW < 1e-6) return { vx: 0, vy: 0 }
+
+    // normalizálás
+    const nx2 = totalVx / totalW
+    const ny2 = totalVy / totalW
+    const len = Math.hypot(nx2, ny2)
+    if(len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: nx2,
+      vy: ny2,
+    }
+  }
+}
+
+
+/**
+ * FoldCell Law — Gravity
+ * =======================
+ * Gravitációs mező szimuláció.
+ *
+ * Tömegpontok vonzzák a teret maguk felé.
+ * A vonzás spirális pályákat hoz létre →
+ * galaxis, fekete lyuk, gravitációs lencse effekt.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   masses     — tömegpontok száma (1..4), default: 3
+ *   G          — gravitációs állandó, default: 1.0
+ *   speed      — tömegpontok mozgása, default: 1.0
+ *   orbit      — tömegpontok körpályán mozognak, default: true
+ *   spiral     — spirális komponens erőssége (0..1), default: 0.4
+ *   softening  — singularitás elkerülés, default: 0.05
+ */
+
+const law_gravity = {
+
+  name: "gravity",
+
+  defaults: {
+    masses:    3,
+    G:         1.0,
+    speed:     1.0,
+    orbit:     true,
+    spiral:    0.4,
+    softening: 0.05,
+  },
+
+  // ── TÖMEGPONTOK POZÍCIÓI ──────────────────────────────────
+  _getMasses(t, count, speed) {
+    const s = t * speed * 0.25
+    const masses = []
+
+    // Egyenlő szögközönként elhelyezett tömegpontok
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2 + s
+      const r     = 0.22 + Math.sin(s * 0.3 + i * 1.3) * 0.08
+      masses.push({
+        x: 0.5 + Math.cos(angle) * r,
+        y: 0.5 + Math.sin(angle) * r,
+        m: 0.6 + Math.sin(s * 0.7 + i * 2.1) * 0.4,
+      })
+    }
+
+    return masses
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p         = { ...this.defaults, ...params }
+    const G         = Math.max(0.1, p.G)
+    const softening = p.softening
+    const spiral    = Math.max(0, Math.min(1, p.spiral))
+    const count     = Math.round(Math.max(1, Math.min(4, p.masses)))
+
+    const masses = this._getMasses(t, count, p.speed)
+
+    let fx = 0
+    let fy = 0
+
+    for (const mass of masses) {
+      const dx   = mass.x - nx   // befelé mutat (vonzás)
+      const dy   = mass.y - ny
+      const dist = Math.sqrt(dx*dx + dy*dy) + softening
+
+      // Newton gravitáció: F = G·m / r²
+      const force = G * mass.m / (dist * dist)
+
+      // Radiális komponens (vonzás)
+      fx += (dx / dist) * force
+      fy += (dy / dist) * force
+
+      // Spirális komponens — tangenciális eltérés
+      // Ez adja a galaxis-szerű spirális pályákat
+      if (spiral > 0) {
+        const tx = -dy / dist  // merőleges
+        const ty =  dx / dist
+        fx += tx * force * spiral
+        fy += ty * force * spiral
+      }
+    }
+
+    const len = Math.hypot(fx, fy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: fx / (1 + len),
+      vy: fy / (1 + len),
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Interference
+ * ============================
+ * Két vagy több hullám interferenciája — moiré / op-art hatás.
+ *
+ * Az interferencia minta akkor a legerősebb amikor
+ * a két hullám frekvenciája vagy szöge kicsit különböző.
+ * FoldCellnél különösen látványos mert a 12 szektoros
+ * cella felerősíti a mintázatot.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   freq1    — első hullám frekvenciája, default: 6.0
+ *   freq2    — második hullám frekvenciája, default: 6.3
+ *   angle1   — első hullám szöge (radián), default: 0
+ *   angle2   — második hullám szöge (radián), default: PI/4
+ *   speed    — animáció sebesség, default: 1.0
+ *   waves    — hullámok száma (2..4), default: 2
+ *   drift    — lassú szög-drift (moiré forgás), default: 0.1
+ */
+
+const law_interference = {
+
+  name: "interference",
+
+  defaults: {
+    freq1:  6.0,
+    freq2:  6.5,
+    angle1: 0,
+    angle2: Math.PI / 5,
+    speed:  1.0,
+    waves:  2,
+    drift:  0.1,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const TAU   = Math.PI * 2
+    const speed = p.speed
+    const drift = p.drift
+
+    // Centrált koordináta
+    const x = nx - 0.5
+    const y = ny - 0.5
+
+    // Lassú szög drift — a moiré minta forog idővel
+    const driftAngle = t * drift * 0.1
+
+    // ── 1. HULLÁM ─────────────────────────────────────────────
+    const a1  = p.angle1 + driftAngle
+    const wx1 = Math.cos(a1), wy1 = Math.sin(a1)
+    const w1  = Math.sin((x*wx1 + y*wy1) * p.freq1 * TAU - t * speed)
+
+    // ── 2. HULLÁM ─────────────────────────────────────────────
+    const a2  = p.angle2 - driftAngle * 0.7
+    const wx2 = Math.cos(a2), wy2 = Math.sin(a2)
+    const w2  = Math.sin((x*wx2 + y*wy2) * p.freq2 * TAU - t * speed * 1.1)
+
+    // ── INTERFERENCIA ─────────────────────────────────────────
+    // Szuperpozíció — a két hullám összeadódik
+    let interference = (w1 + w2) * 0.5
+
+    // ── 3. ÉS 4. HULLÁM (opcionális) ─────────────────────────
+    if (p.waves >= 3) {
+      const a3  = p.angle1 + Math.PI * 0.33 + driftAngle * 0.5
+      const wx3 = Math.cos(a3), wy3 = Math.sin(a3)
+      const w3  = Math.sin((x*wx3 + y*wy3) * (p.freq1 * 1.15) * TAU - t * speed * 0.9)
+      interference = (w1 + w2 + w3) / 3
+    }
+
+    if (p.waves >= 4) {
+      const a4  = p.angle2 + Math.PI * 0.66 - driftAngle * 0.3
+      const wx4 = Math.cos(a4), wy4 = Math.sin(a4)
+      const w4  = Math.sin((x*wx4 + y*wy4) * (p.freq2 * 0.85) * TAU - t * speed * 1.2)
+      interference = (w1 + w2 + w4) / 3
+    }
+
+    // ── GRADIENS → VEKTOR ─────────────────────────────────────
+    // Az interferencia mező gradiense adja az irányvektort
+    const eps  = 0.01
+    const ix1  = (p.angle1 + driftAngle)
+    const ix2  = (p.angle2 - driftAngle * 0.7)
+
+    let gx = Math.cos(ix1) * p.freq1 * Math.cos((x*Math.cos(ix1)+y*Math.sin(ix1))*p.freq1*TAU - t*speed)
+             + Math.cos(ix2) * p.freq2 * Math.cos((x*Math.cos(ix2)+y*Math.sin(ix2))*p.freq2*TAU - t*speed*1.1)
+
+    let gy = Math.sin(ix1) * p.freq1 * Math.cos((x*Math.cos(ix1)+y*Math.sin(ix1))*p.freq1*TAU - t*speed)
+             + Math.sin(ix2) * p.freq2 * Math.cos((x*Math.cos(ix2)+y*Math.sin(ix2))*p.freq2*TAU - t*speed*1.1)
+
+    for (const [a,f,k] of [[p.angle1 + Math.PI * .33 + driftAngle * .5,p.freq1*1.15,.9],[p.angle2 + Math.PI*.66-driftAngle*.3,p.freq2*.85,1.2]].slice(0,Math.max(0,Math.min(2,p.waves-2)))) {
+      const g = f*Math.cos((x*Math.cos(a)+y*Math.sin(a))*f*TAU-t*speed*k);
+      gx += Math.cos(a)*g; gy += Math.sin(a)*g;
+    }
+    gx /= Math.max(1,p.freq1+p.freq2); gy /= Math.max(1,p.freq1+p.freq2);
+    const len = Math.hypot(gx, gy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: gx,
+      vy: gy,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Kaleidoscope
+ * ============================
+ * Mandala / kaleidoszkóp szimmetria mező.
+ *
+ * A tér n-szeres forgási szimmetriával van torzítva.
+ * Minden szegmens tükrözve ismétlődik → mandala hatás.
+ *
+ * FoldCellnél különösen erős mert a 12 szektoros cella
+ * természetesen illeszkedik a 6/12-szeres szimmetriához.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   symmetry   — szimmetria fok (3..12), default: 6
+ *   freq       — mintázat sűrűsége, default: 4.0
+ *   speed      — animáció sebesség, default: 1.0
+ *   twist      — belső csavarodás erőssége, default: 0.5
+ *   radialWave — sugárirányú hullám (0..1), default: 0.5
+ *   mirror     — tükrözés be/ki, default: true
+ */
+
+const law_kaleidoscope = {
+
+  name: "kaleidoscope",
+
+  defaults: {
+    symmetry:   6,
+    freq:       4.0,
+    speed:      1.0,
+    twist:      0.5,
+    radialWave: 0.5,
+    mirror:     true,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const n          = Math.max(2, Math.round(p.symmetry))
+    const freq       = Math.max(0.1, p.freq)
+    const speed      = p.speed
+    const twist      = p.twist
+    const radialWave = p.radialWave
+    const mirror     = p.mirror
+
+    const TAU = Math.PI * 2
+
+    // Centrált koordináta
+    const dx = nx - 0.5
+    const dy = ny - 0.5
+
+    const r  = Math.sqrt(dx*dx + dy*dy)
+    let   th = Math.atan2(dy, dx)  // -π..π
+
+    // ── KALEIDOSZKÓP TRANSZFORMÁCIÓ ───────────────────────────
+    // A szöget n egyenlő szegmensre osztjuk
+    const segAngle = TAU / n
+
+    // Normalizált szög 0..segAngle
+    th = ((th % segAngle) + segAngle) % segAngle
+
+    // Tükrözés — mandala effekt
+    if (mirror && th > segAngle * 0.5) {
+      th = segAngle - th
+    }
+
+    // ── BELSŐ CSAVARODÁS ──────────────────────────────────────
+    // Középtől távolabb erősebb csavarodás
+    const twistedTh = th + r * twist * TAU * 0.5
+
+    // ── SUGÁRIRÁNYÚ HULLÁM ────────────────────────────────────
+    const radPhase = r * freq * TAU - t * speed
+    const radWave  = Math.sin(radPhase) * radialWave
+
+    // ── VÉGSŐ FÁZIS ───────────────────────────────────────────
+    const finalTh = twistedTh * n + radWave + t * speed * 0.3
+
+    // Fázisból vektor
+    const vx = Math.cos(finalTh)
+    const vy = Math.sin(finalTh)
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx / len,
+      vy: vy / len,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Magnetic
+ * ========================
+ * Mágneses mező szimuláció.
+ *
+ * Pont-töltések hoznak létre vektormezőt.
+ * A töltések vonzzák vagy taszítják egymást.
+ * A mező mezővonalakat rajzol — klasszikus fizika vizuál.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   charges    — töltések listája [{x, y, strength}]
+ *                default: dipólus (+ és - töltés)
+ *   falloff    — erő csökkenés (1=lineáris, 2=négyzetes), default: 2
+ *   speed      — animáció sebesség (töltések mozgása), default: 1.0
+ *   orbit      — töltések körpályán mozognak, default: true
+ *   audioReact — beat-re új töltés jelenik meg, default: true
+ */
+
+const law_magnetic = {
+
+  name: "magnetic",
+
+  defaults: {
+    falloff:    2.0,
+    speed:      1.0,
+    orbit:      true,
+    audioReact: true,
+  },
+
+  // ── TÖLTÉSEK POZÍCIÓI (idő alapján) ─────────────────────────
+  _getCharges(t, params) {
+    const speed = params.speed ?? 1.0
+    const s     = t * speed * 0.3
+
+    // Alap dipólus — + és - töltés körbejár
+    return [
+      // + töltés — nagy körpálya
+      {
+        x:        0.5 + Math.cos(s) * 0.28,
+        y:        0.5 + Math.sin(s) * 0.28,
+        strength: 1.0,
+      },
+      // - töltés — ellentétes irány
+      {
+        x:        0.5 + Math.cos(s + Math.PI) * 0.28,
+        y:        0.5 + Math.sin(s + Math.PI) * 0.28,
+        strength: -1.0,
+      },
+      // Harmadik töltés — kisebb, gyorsabb körpálya
+      {
+        x:        0.5 + Math.cos(s * 1.7 + 1.2) * 0.18,
+        y:        0.5 + Math.sin(s * 1.7 + 1.2) * 0.18,
+        strength: 0.6,
+      },
+      // Negyedik töltés — lassú, széles körpálya
+      {
+        x:        0.5 + Math.cos(s * 0.5 + 2.5) * 0.35,
+        y:        0.5 + Math.sin(s * 0.5 + 2.5) * 0.35,
+        strength: -0.7,
+      },
+    ]
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p       = { ...this.defaults, ...params }
+    const falloff = Math.max(0.5, Math.min(3, p.falloff))
+
+    const charges = this._getCharges(t, p)
+
+    let vx = 0
+    let vy = 0
+
+    for (const charge of charges) {
+      const dx   = nx - charge.x
+      const dy   = ny - charge.y
+      const dist = Math.sqrt(dx*dx + dy*dy)
+
+      if (dist < 1e-4) continue
+
+      // Coulomb-szerű erő: F ∝ q / r^falloff
+      const force = charge.strength / Math.pow(dist, falloff)
+
+      // Irány: töltés felé (vonzás) vagy el tőle (taszítás)
+      // + töltés → vonzás (befelé)
+      // - töltés → taszítás (kifelé)
+      // De mezővonalakhoz: mindkettő a töltéstől sugárirányban
+
+      // Dipólus mezővonal: + töltéstől kifelé, - felé befelé
+      const sign = charge.strength > 0 ? 1 : -1
+      vx += (dx / dist) * force
+      vy += (dy / dist) * force
+    }
+
+    // ── TANGENCIÁLIS KOMPONENS (mezővonalak) ─────────────────
+    // A valódi mágneses mezővonalakhoz merőleges komponens kell
+    // Ez adja a jellegzetes hurkos mezővonal mintát
+    const mag = Math.hypot(vx, vy)
+    if (mag < 1e-6) return { vx: 0, vy: 0 }
+
+    // Kis tangenciális eltérés → mezővonalak görbülnek
+    const tangFactor = 0.3
+    const tx = -vy / mag * tangFactor
+    const ty =  vx / mag * tangFactor
+
+    vx = vx / mag + tx
+    vy = vy / mag + ty
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx / len,
+      vy: vy / len,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Pulse
+ * ====================
+ * Lüktető sugárirányú mező.
+ *
+ * Egy középpontból kifelé terjedő hullámgyűrűk.
+ * Mint egy szívverés vagy vízbe ejtett kő hatása.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   cx         — középpont X (0..1), default: 0.5
+ *   cy         — középpont Y (0..1), default: 0.5
+ *   frequency  — gyűrűk sűrűsége, default: 6.0
+ *   speed      — terjedési sebesség, default: 1.0
+ *   amplitude  — erősség (0..1), default: 1.0
+ *   radial     — sugárirány súlya (0..1), default: 0.7
+ *               0 = tiszta tangenciális, 1 = tiszta sugárirányú
+ */
+
+const law_pulse = {
+
+  name: "pulse",
+
+  defaults: {
+    cx:        0.5,
+    cy:        0.5,
+    frequency: 6.0,
+    speed:     1.0,
+    amplitude: 1.0,
+    radial:    0.7,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const TAU = Math.PI * 2
+
+    const cx        = p.cx
+    const cy        = p.cy
+    const frequency = Math.max(0, p.frequency)
+    const speed     = p.speed
+    const amplitude = Math.max(0, Math.min(1, p.amplitude))
+    const radial    = Math.max(0, Math.min(1, p.radial))
+
+    // középponttól való vektor
+    const dx   = nx - cx
+    const dy   = ny - cy
+    const dist = Math.hypot(dx, dy)
+
+    if (dist < 1e-6) return { vx: 0, vy: 0 }
+
+    // sugárirányú egységvektor (kifelé)
+    const rx = dx / dist
+    const ry = dy / dist
+
+    // tangenciális egységvektor (merőleges)
+    const tx = -ry
+    const ty =  rx
+
+    // hullámgyűrű fázis — kifelé terjed az idővel
+    const phase = dist * frequency * TAU - t * speed
+    const wave  = Math.sin(phase)
+
+    // falloff: középen erős, kifelé gyengül
+    const falloff = 1 / (1 + dist * 3)
+
+    // sugár + tangenciális keverése
+    const vx = (rx * radial + tx * (1 - radial)) * wave * amplitude * falloff
+    const vy = (ry * radial + ty * (1 - radial)) * wave * amplitude * falloff
+
+    // normalizálás
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx,
+      vy: vy
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Shear
+ * =====================
+ * Nyírás / csúszó grid mező.
+ *
+ * A tér sorai egymáshoz képest elcsúsznak →
+ * hipnotikus, hullámzó grid hatás.
+ * Op-art klasszikus: Bridget Riley stílus.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   shearX     — vízszintes nyírás erőssége, default: 2.0
+ *   shearY     — függőleges nyírás erőssége, default: 1.0
+ *   freq       — hullám frekvencia, default: 4.0
+ *   speed      — animáció sebesség, default: 1.0
+ *   twist      — forgó shear (időben forog), default: 0.2
+ *   layers     — shear rétegek száma (1..3), default: 2
+ */
+
+const law_shear = {
+
+  name: "shear",
+
+  defaults: {
+    shearX: 2.0,
+    shearY: 1.0,
+    freq:   4.0,
+    speed:  1.0,
+    twist:  0.2,
+    layers: 2,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p      = { ...this.defaults, ...params }
+    const freq   = p.freq
+    const speed  = p.speed
+    const twist  = p.twist
+    const layers = Math.round(Math.max(1, Math.min(3, p.layers)))
+
+    const TAU = Math.PI * 2
+
+    // Időbeli forgás — a shear iránya lassan forog
+    const angle = t * twist * 0.1
+    const cosA  = Math.cos(angle)
+    const sinA  = Math.sin(angle)
+
+    // Rotált koordináta
+    const rx = nx * cosA - ny * sinA
+    const ry = nx * sinA + ny * cosA
+
+    // ── 1. RÉTEG — vízszintes shear ──────────────────────────
+    // Minden sor (y) más fázisban van → csúszó sorok
+    const shear1 = Math.sin(ry * freq * TAU + t * speed) * p.shearX
+    const phase1 = (rx + shear1) * freq * TAU
+
+    let totalPhase = phase1
+
+    // ── 2. RÉTEG — függőleges shear ──────────────────────────
+    if (layers >= 2) {
+      const shear2 = Math.sin(rx * freq * 0.7 * TAU - t * speed * 0.8) * p.shearY
+      const phase2 = (ry + shear2) * freq * 0.7 * TAU
+      totalPhase = (phase1 + phase2) * 0.5
+    }
+
+    // ── 3. RÉTEG — átlós shear ───────────────────────────────
+    if (layers >= 3) {
+      const diag   = (rx + ry) * 0.707
+      const shear3 = Math.sin(diag * freq * 1.3 * TAU + t * speed * 1.2) * (p.shearX + p.shearY) * 0.5
+      const phase3 = (diag + shear3) * freq * 1.3 * TAU
+      totalPhase = (phase1 + phase2 + phase3) / 3
+    }
+
+    // Gradiens → vektor
+    // A shear mező gradiense adja az irányvektort
+    const vx = Math.cos(totalPhase)
+    const vy = Math.sin(totalPhase)  // merőleges → csúszás irány
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx / len,
+      vy: vy / len,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Spiral
+ * ======================
+ * Logaritmikus spirál mező.
+ *
+ * A természet spirálja — kagylóház, galaxis, napraforgó.
+ * r = a · e^(b·θ)
+ *
+ * A vektormező mindig érintőleges a spirálhoz →
+ * a részecskék és a FoldCell cellák spirálisan forognak.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   arms       — spirál karok száma (1..8), default: 2
+ *   tightness  — spirál szorossága, default: 0.3
+ *   freq       — spirál frekvenciája, default: 3.0
+ *   speed      — forgás sebessége, default: 1.0
+ *   inward     — befelé vagy kifelé forog, default: false
+ *   cx, cy     — spirál középpontja, default: 0.5, 0.5
+ */
+
+const law_spiral = {
+
+  name: "spiral",
+
+  defaults: {
+    arms:      2,
+    tightness: 0.3,
+    freq:      3.0,
+    speed:     1.0,
+    inward:    false,
+    cx:        0.5,
+    cy:        0.5,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const arms      = Math.max(1, Math.round(p.arms))
+    const tightness = Math.max(0.05, p.tightness)
+    const freq      = p.freq
+    const speed     = p.speed
+    const inward    = p.inward
+
+    // Centrált koordináta
+    const dx = nx - p.cx
+    const dy = ny - p.cy
+
+    const r  = Math.sqrt(dx*dx + dy*dy)
+    const th = Math.atan2(dy, dx)
+
+    if (r < 1e-6) return { vx: 0, vy: 0 }
+
+    // ── LOGARITMIKUS SPIRÁL FÁZIS ─────────────────────────────
+    // A logaritmikus spirál egyenlete: θ = (1/b) · ln(r/a)
+    // Ahol b a szorosság és a az alap rádiusz
+    const logR = Math.log(r + 0.001)
+
+    // Spirál fázis — hány "fordulat" vagyunk a középponttól
+    const spiralPhase = th * arms - logR / tightness
+
+    // Időbeli animáció
+    const animPhase = spiralPhase + t * speed
+
+    // ── ÉRINTŐLEGES VEKTOR ────────────────────────────────────
+    // A spirálhoz érintőleges vektor:
+    // tangent = (-sin(θ), cos(θ)) + radial * tightness
+    const sinTh = dy / r
+    const cosTh = dx / r
+
+    // Tangenciális (forgó) komponens
+    const dir = inward ? 1 : -1
+    const tx  = -sinTh * dir
+    const ty  =  cosTh * dir
+
+    // Radiális komponens (befelé szívás/kifelé tolás)
+    const radialStrength = tightness * 0.5
+    const rx = -cosTh * radialStrength * dir
+    const ry = -sinTh * radialStrength * dir
+
+    // Spirál moduláció — a fázis alapján erősebb/gyengébb zónák
+    const mod = 0.7 + Math.sin(animPhase * freq) * 0.3
+
+    let vx = (tx + rx) * mod
+    let vy = (ty + ry) * mod
+
+    // ── GALAXIS EFFEKT ────────────────────────────────────────
+    // Középen gyorsabb forgás, kint lassabb (diff. rotáció)
+    const falloff = 1.0 / (1.0 + r * 2.0)
+    vx *= (0.3 + falloff * 0.7)
+    vy *= (0.3 + falloff * 0.7)
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx,
+      vy: vy,
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Vortex
+ * =====================
+ * Forgó örvény mező.
+ *
+ * Minden pont a középpont körül forog.
+ * A forgás iránya és erőssége paraméterezhető.
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   cx         — örvény középpont X (0..1), default: 0.5
+ *   cy         — örvény középpont Y (0..1), default: 0.5
+ *   strength   — forgás erőssége, default: 1.0
+ *   direction  — 1 = óramutató járása ellen, -1 = szerint, default: 1
+ *   tightness  — belső összehúzódás (0..1), default: 0.3
+ *   speed      — animáció sebesség szorzó, default: 1.0
+ */
+
+const law_vortex = {
+
+  name: "vortex",
+
+  defaults: {
+    cx:        0.5,
+    cy:        0.5,
+    strength:  1.0,
+    direction: 1,
+    tightness: 0.3,
+    speed:     1.0,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const cx        = p.cx
+    const cy        = p.cy
+    const strength  = p.strength
+    const direction = p.direction >= 0 ? 1 : -1
+    const tightness = p.tightness
+    const speed     = p.speed
+
+    // középponttól való vektor
+    const dx = nx - cx
+    const dy = ny - cy
+
+    const dist = Math.hypot(dx, dy)
+    if (dist < 1e-6) return { vx: 0, vy: 0 }
+
+    // tangenciális irány (merőleges a radiálisra)
+    const tx = -dy / dist * direction
+    const ty =  dx / dist * direction
+
+    // radiális húzás (befelé szívás)
+    const rx = -dx / dist
+    const ry = -dy / dist
+
+    // tightness: 0 = tiszta forgás, 1 = erős befelé szívás
+    const vx = tx * (1 - tightness) + rx * tightness
+    const vy = ty * (1 - tightness) + ry * tightness
+
+    // időfüggő fázis moduláció
+    const phase = Math.sin(t * speed + dist * 6.28)
+    const mod = 0.85 + phase * 0.15
+
+    // falloff: középen erős, kifelé gyengül
+    const falloff = 1 / (1 + dist * 3)
+
+    const fx = vx * strength * mod * falloff
+    const fy = vy * strength * mod * falloff
+
+    // normalizálás
+    const len = Math.hypot(fx, fy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: fx,
+      vy: fy
+    }
+  }
+
+}
+
+
+/**
+ * FoldCell Law — Wave
+ * ===================
+ * Hullám mező.
+ *
+ * Síkhullám amely egy irányban terjed.
+ * Több hullám összeadható (interference).
+ *
+ * compute(nx, ny, t, params) → { vx, vy }
+ *
+ * Params:
+ *   angle      — hullám terjedési iránya (radián), default: 0 (jobbra)
+ *   frequency  — hullám sűrűsége, default: 4.0
+ *   amplitude  — kitérés erőssége (0..1), default: 1.0
+ *   speed      — terjedési sebesség, default: 1.0
+ *   interference — második hullám erőssége (0..1), default: 0.0
+ *   angle2     — második hullám iránya (radián), default: PI/2
+ */
+
+const law_wave = {
+
+  name: "wave",
+
+  defaults: {
+    angle:         0,
+    frequency:     4.0,
+    amplitude:     1.0,
+    speed:         1.0,
+    interference:  0.0,
+    angle2:        Math.PI / 2,
+  },
+
+  compute(nx, ny, t, params = {}) {
+
+    const p = { ...this.defaults, ...params }
+
+    const TAU = Math.PI * 2
+
+    const angle        = p.angle
+    const frequency    = p.frequency
+    const amplitude    = Math.max(0, Math.min(1, p.amplitude))
+    const speed        = p.speed
+    const interference = Math.max(0, Math.min(1, p.interference))
+    const angle2       = p.angle2
+
+    // ── ELSŐ HULLÁM ───────────────────────────────────────────────
+
+    const wdx = Math.cos(angle)
+    const wdy = Math.sin(angle)
+
+    const proj1  = nx * wdx + ny * wdy
+    const phase1 = proj1 * frequency * TAU - t * speed
+    const wave1  = Math.sin(phase1)
+
+    const perp1x = -wdy
+    const perp1y =  wdx
+
+    let vx = perp1x * wave1 * amplitude
+    let vy = perp1y * wave1 * amplitude
+
+    // ── MÁSODIK HULLÁM (interference) ────────────────────────────
+
+    if (interference > 1e-6) {
+
+      const wdx2 = Math.cos(angle2)
+      const wdy2 = Math.sin(angle2)
+
+      const proj2  = nx * wdx2 + ny * wdy2
+      const phase2 = proj2 * (frequency * 1.15) * TAU - t * speed * 1.1
+      const wave2  = Math.sin(phase2)
+
+      const perp2x = -wdy2
+      const perp2y =  wdx2
+
+      vx += perp2x * wave2 * amplitude * interference
+      vy += perp2y * wave2 * amplitude * interference
+    }
+
+    // ── NORMALIZÁLÁS ─────────────────────────────────────────────
+
+    const len = Math.hypot(vx, vy)
+    if (len < 1e-6) return { vx: 0, vy: 0 }
+
+    return {
+      vx: vx,
+      vy: vy
+    }
+  }
+
+}
+
+const LAW_BANK = [law_attractor,law_claude_neural,law_fluid,law_fractal_vortex,law_gravity,law_interference,law_kaleidoscope,law_magnetic,law_pulse,law_shear,law_spiral,law_vortex,law_wave];
+
+
+function chladniWave(x, y, freq, phase, time, energy) {
+  const nx = (x / W) * 4 - 2;
+  const ny = (y / H) * 4 - 2;
+  const r = Math.hypot(nx, ny);
+  const angle = Math.atan2(ny, nx);
+  
+  // ALAPHULLÁMOK — mint a hertz gerjesztés
+  let wave = 0;
+  
+  // Radiális hullám (körkörös)
+  wave += Math.sin(r * freq * 0.8 - time * 2) * 0.3;
+  
+  // Azimutális hullám (csavarodás — Navier-Stokes)
+  wave += Math.sin(angle * 3 + r * freq * 0.4 + time) * 0.25;
+  
+  // Kereszt hullám (Chladni csomóvonalak)
+  wave += Math.sin(nx * freq * 0.5) * Math.cos(ny * freq * 0.5) * 0.3;
+  
+  // Magasabb harmonikusok
+  wave += Math.sin(nx * freq * 1.2 + phase) * 0.1;
+  wave += Math.cos(ny * freq * 1.2 - phase) * 0.1;
+  
+  // Beat moduláció
+  if (beat > 0.2) {
+    wave += Math.sin(r * 2.5 - beat * 10) * 0.15;
+  }
+  
+  // Normalizálás 0-1 közé
+  let val = (wave + 0.8) / 2.5;
+  val = Math.min(0.9, Math.max(0, val));
+  
+  // Energia hatása (erősebb hang = több por a csomóvonalakra)
+  val = val * (0.4 + energy * 0.8);
+  
+  return val;
+}
+
+function getColor(d) {
+  if (d < 0.08) return '#000';
+  if (d < 0.20) return '#00ddbb';
+  if (d < 0.35) return '#00ffff';
+  if (d < 0.50) return '#ff69b4';
+  if (d < 0.65) return '#ff99cc';
+  if (d < 0.80) return '#bb77ff';
+  if (d < 0.92) return '#9944ff';
+  return '#fff';
+}
+
+
+for(const k of [...LAW_BANK.map(l=>l.name),'karman','navier_stokes','crystallization','fractal_growth','diffusion','toroidal'])weights[k]=0;
+function updateWeights(){
+ const {bass:b,mid:m,high:h,energy:e,beatPulse:p,sustain:s,dynamics:d,flux:f}=audioFeatures;
+ const live=gate(e,.015,.22); // silence turns the additional laws off
+ const target={
+ attractor:gate(h,.12,.65)*gate(d,.08,.55),
+ claude_neural:gate(p,.12,.85)*gate(h+m,.12,.85),
+ fluid:gate(e,.04,.65),fractal_vortex:gate(h,.09,.75)*gate(m+h,.12,.75),
+ gravity:gate(b,.12,.8),interference:gate(m,.11,.7)*gate(h+b,.15,.95),
+ kaleidoscope:gate(s,.12,.7)*gate(m,.12,.7),magnetic:gate(m+h,.15,1.1)*gate(d,.06,.55),
+ pulse:gate(p,.08,.9),shear:gate(m,.1,.7)*gate(d+f,.08,.7),
+ spiral:gate(b+m*.45,.12,.85),vortex:gate(b,.08,.75)*gate(p+d,.08,.85),
+ wave:gate(m+h*.35,.10,.85),karman:gate(p+d,.10,.95)*gate(b+m,.15,.95),
+ navier_stokes:gate(b,.10,.8),crystallization:gate(s,.18,.75)*gate(1-d,.55,.95),
+ fractal_growth:gate(h,.12,.75)*gate(s+m+h*.6,.2,1.1),
+ diffusion:gate(e,.08,.75),toroidal:gate(b+m*.5,.12,.85)*gate(d+p+s,.10,.9)};
+ for(const k in weights){const goal=.62*live*target[k];weights[k]+=(goal-weights[k])*(goal>weights[k]?.22:.10);if(weights[k]<.0001)weights[k]=0;}
+}
+function paramsFor(name){const {bass:b,mid:m,high:h,beatPulse:p,energy:e}=audioFeatures;
+  switch(name){
+    case 'fluid':return {scale:2.5+3*h,turbulence:.2+.65*h,speed:.7+b*2,octaves:3};
+    case 'fractal_vortex':return {audioData:audioFeatures,tightness:.15+.25*b,fractalD:.8+1.3*h};
+    case 'attractor':return {a:-1.7+.7*b,b:1.8+.6*h,iterations:5+Math.round(h*5)};
+    case 'claude_neural':return {pulseCount:3+Math.round(h*3),speed:.7+b*2,audioData:audioFeatures};
+    case 'gravity':return {masses:2+Math.round(h*2),G:.6+b,spiral:.2+m*.6};
+    case 'interference':return {freq1:3+8*m,freq2:3.3+9*h,waves:2+Math.round(h*2)};
+    case 'kaleidoscope':return {symmetry:4+Math.round(m*8),twist:.2+b*.8};
+    case 'magnetic':return {speed:.5+m*1.5};
+    case 'pulse':return {frequency:3+8*m,amplitude:.2+.8*p,speed:1+b*4};
+    case 'shear':return {shearX:.5+b,shearY:.3+m,freq:2+4*h};
+    case 'spiral':return {arms:2+Math.round(h*5),tightness:.1+.5*m,speed:.5+b*2};
+    case 'vortex':return {strength:.6+b,tightness:.12+.5*m,cx:.5+Math.sin(simTime*.7)*.15,cy:.5+Math.cos(simTime*.5)*.15};
+    case 'wave':return {angle:simTime*.12+Math.PI*m,frequency:2+7*m,amplitude:.4+e*.6,interference:h};
+    default:return {};
+  }
+}
+// Toroidal cross-section, not a 3D torus. Two poloidal rolls generated by streamfunction.
+function toroidal(x,y,t){const X=(x-.5)*2,Y=(y-.5)*2;return {vx:-X*Math.sin(Math.PI*Y)*.8,vy:Math.cos(Math.PI*Y)*(1-X*X)*.65};}
+// Idealized staggered alternating vortex wake; not a CFD-resolved Karman street.
+function karman(x,y,t){let u=.28,v=0;const rate=.12+.22*audioFeatures.bass;
+  for(let k=0;k<6;k++){const a=((t*rate+k/6)%1),cx=.18+.8*a,cy=.5+(k%2?-.12:.12);const dx=x-cx,dy=y-cy,r2=dx*dx+dy*dy+.004,sgn=k%2?-1:1,fall=Math.exp(-r2/.045)*sgn*.035;u+=-dy/r2*fall;v+=dx/r2*fall;}
+  return {vx:u,vy:v};}
+function at(a,x,y){return a[clamp(y,0,H-1)*W+clamp(x,0,W-1)];}
+function sample(a,x,y){x=clamp(x,0,W-1);y=clamp(y,0,H-1);const i=Math.floor(x),j=Math.floor(y),fx=x-i,fy=y-j;return (1-fy)*((1-fx)*at(a,i,j)+fx*at(a,i+1,j))+fy*((1-fx)*at(a,i,j+1)+fx*at(a,i+1,j+1));}
+const tx=new Float32Array(N),ty=new Float32Array(N),div=new Float32Array(N),pr=new Float32Array(N),pr2=new Float32Array(N);
+// Approximate 2D incompressible velocity step: advection, viscosity, pressure projection.
+function velocityStep(){
+  const ns=weights.navier_stokes;
+  const active=LAW_BANK.filter(l=>weights[l.name]>.018).map(l=>({l,w:weights[l.name],p:paramsFor(l.name)}));
+  const sumW=active.reduce((a,b)=>a+b.w,0)+weights.karman+weights.toroidal;
+  const norm=Math.max(1,sumW);
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const i=y*W+x,nx=x/(W-1),ny=y/(H-1);let u=0,v=0;
+    for(const {l,w,p} of active){const q=l.compute(nx,ny,simTime,p);if(Number.isFinite(q.vx)&&Number.isFinite(q.vy)){u+=clamp(q.vx,-2,2)*w;v+=clamp(q.vy,-2,2)*w;}}
+    if(weights.karman>.006){const q=karman(nx,ny,simTime);u+=q.vx*weights.karman;v+=q.vy*weights.karman;}
+    if(weights.toroidal>.006){const q=toroidal(nx,ny,simTime);u+=q.vx*weights.toroidal;v+=q.vy*weights.toroidal;}
+    // Neighbor-dependent fractal and crystal transport. Local occupancy drives branching and attachment.
+    const dx=(field[y][Math.min(W-1,x+1)]-field[y][Math.max(0,x-1)])*.5;
+    const dy=(field[Math.min(H-1,y+1)][x]-field[Math.max(0,y-1)][x])*.5;
+    const ang=Math.atan2(dy,dx), arms=6;
+    const branch=(.5+.5*Math.cos(arms*ang+Math.sin(nx*16+ny*12)*.7));
+    const fr=weights.fractal_growth;
+    u+=fr*(-dy*1.7+dx*branch*1.1);v+=fr*(dx*1.7+dy*branch*1.1);
+    const vis=.10*ns;
+    const oldU=sample(velX,x-velX[i],y-velY[i]),oldV=sample(velY,x-velX[i],y-velY[i]);
+    const avgU=(at(velX,x-1,y)+at(velX,x+1,y)+at(velX,x,y-1)+at(velX,x,y+1))*.25;
+    const avgV=(at(velY,x-1,y)+at(velY,x+1,y)+at(velY,x,y-1)+at(velY,x,y+1))*.25;
+    tx[i]=(oldU*.70+u/norm*.22*(1+ns*.3))*(1-vis)+avgU*vis;
+    ty[i]=(oldV*.70+v/norm*.22*(1+ns*.3))*(1-vis)+avgV*vis;
+    if(x===0||x===W-1)tx[i]=0;if(y===0||y===H-1)ty[i]=0;
+  }
+  if(ns>.01){
+    pr.fill(0);
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){let i=y*W+x;div[i]=.5*(at(tx,x+1,y)-at(tx,x-1,y)+at(ty,x,y+1)-at(ty,x,y-1));}
+    for(let k=0;k<12;k++){for(let y=0;y<H;y++)for(let x=0;x<W;x++){let i=y*W+x;pr2[i]=(at(pr,x-1,y)+at(pr,x+1,y)+at(pr,x,y-1)+at(pr,x,y+1)-div[i])*.25;}pr.set(pr2);}
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){let i=y*W+x;tx[i]-=ns*.5*(at(pr,x+1,y)-at(pr,x-1,y));ty[i]-=ns*.5*(at(pr,x,y+1)-at(pr,x,y-1));}
+  }
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){let i=y*W+x;const lock=1-.78*crystal[i];velX[i]=x===0||x===W-1?0:clamp(tx[i]*lock,-.40,.40);velY[i]=y===0||y===H-1?0:clamp(ty[i]*lock,-.40,.40);}
+}
+
+// FoldCell-inspired dominant pigment: same material flux transports each pigment.
+// This is an XY grid, not a 3D mesh; no geometric renderer is used.
+const palette=['#00ddbb','#00ffff','#ff69b4','#ff99cc','#bb77ff','#9944ff','#fff','#4488ff','#66e5aa','#ffd580','#ffaa66'];
+const P=palette.length;
+const pigment=new Float32Array(N*P), staged=new Float32Array(N*P), deltaPig=new Float32Array(N*P);
+const mass=new Float32Array(N),deltaMass=new Float32Array(N),newCrystal=new Float32Array(N),waveMap=new Float32Array(N);
+const shown=new Array(N),shownColor=new Array(N),grad=[' ','░','▒','▓','█','▓','▒','░',' '];
+function baseIndex(d){return d<.20?0:d<.35?1:d<.50?2:d<.65?3:d<.80?4:d<.92?5:6;}
+function sourceIndex(i,d,q){
+ // Accents only in local high-response regions, never a global hue cycle.
+ const x=i%W,y=(i/W)|0,dx=waveMap[y*W+Math.min(W-1,x+1)]-waveMap[y*W+Math.max(0,x-1)],dy=waveMap[Math.min(H-1,y+1)*W+x]-waveMap[Math.max(0,y-1)*W+x];
+ const edge=Math.hypot(dx,dy),speed=Math.hypot(velX[i],velY[i]);
+ if(d>.32&&crystal[i]>.30&&weights.crystallization>.15)return 9;
+ if(d>.27&&beat>.45&&weights.pulse>.22&&edge>.085&&speed>.07)return 10;
+ if(d>.24&&weights.fractal_growth>.23&&edge>.12)return 8;
+ if(d>.19&&weights.wave>.23&&edge>.12&&speed>.12)return 7;
+ return baseIndex(d);
+}
+function transfer(i,j,f){if(f<=0)return;let m=mass[i]*f;deltaMass[i]-=m;deltaMass[j]+=m;for(let k=0;k<P;k++){let a=staged[i*P+k]*f;deltaPig[i*P+k]-=a;deltaPig[j*P+k]+=a;}}
+function updateField(){
+ simTime+=DT;tick++;updateWeights();
+ if(tick%4===1)velocityStep();
+ const diff=.04+.008*weights.diffusion,retain=.97-diff;
+ let nodes=0;
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){let i=y*W+x;waveMap[i]=chladniWave(x,y,Math.min(3000,currentFreq)/300+.5,flowPhase,simTime,lastEnergy);}
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+  const i=y*W+x,q=waveMap[i],old=field[y][x],src=.045*q+(Math.abs(q-.3)<.08?.015:0);
+  const ns=[x>0?i-1:-1,x<W-1?i+1:-1,y>0?i-W:-1,y<H-1?i+W:-1].filter(j=>j>=0);
+  let sm=0,sc=0;for(const j of ns){sm+=field[(j/W)|0][j%W];sc+=crystal[j];}
+  const raw=old*retain+sm/ns.length*diff+src, scale=raw>.92?.92/raw:1;
+  mass[i]=raw*scale;const color=sourceIndex(i,mass[i],q);
+  for(let k=0;k<P;k++){let sum=0;for(const j of ns)sum+=pigment[j*P+k];staged[i*P+k]=(pigment[i*P+k]*retain+sum/ns.length*diff+(k===color?src:0))*scale;}
+  const cw=weights.crystallization,fw=weights.fractal_growth;
+  newCrystal[i]=clamp(crystal[i]+(sc/ns.length*.065+gate(q,.28,.42)*.008)*gate(old,.12,.6)*(cw+fw*.55)-(.006+.025*(1-cw)*audioFeatures.dynamics+.008*(1-Math.max(cw,fw)))*crystal[i]);
+  if(Math.abs(q-.3)<.05)nodes++;
+ }
+ deltaMass.fill(0);deltaPig.fill(0);
+ // Shared faces transfer material and colour, in opposite directions if the vector reverses.
+ // Weak transport protects the original Chladni structure.
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+  const i=y*W+x;
+  if(x<W-1){const j=i+1,f=clamp((velX[i]+velX[j])*.075+(newCrystal[j]-newCrystal[i])*weights.crystallization*.025,-.065,.065);if(f>0)transfer(i,j,f);else transfer(j,i,-f);}
+  if(y<H-1){const j=i+W,f=clamp((velY[i]+velY[j])*.075+(newCrystal[j]-newCrystal[i])*weights.crystallization*.025,-.065,.065);if(f>0)transfer(i,j,f);else transfer(j,i,-f);}
+ }
+ for(let i=0;i<N;i++){const m=Math.max(0,mass[i]+deltaMass[i]),s=m>.92?.92/m:1;field[(i/W)|0][i%W]=m*s;for(let k=0;k<P;k++)pigment[i*P+k]=Math.max(0,staged[i*P+k]+deltaPig[i*P+k])*s;}
+ crystal.set(newCrystal);nodeCount=Math.floor(nodes/20);
+}
+// Keep original DOM/monospace ASCII geometry; update existing cells instead of rebuilding DOM.
+const spans=[];canvas.textContent='';
+for(let y=0;y<H;y++){const row=document.createElement('div');row.style.cssText='white-space:pre;line-height:1.2;';for(let x=0;x<W;x++){const s=document.createElement('span');s.textContent=' ';row.append(s);spans.push(s);}canvas.append(row);}
+function draw(){
+ const active=Object.values(weights).some(v=>v>.025);
+ for(let i=0;i<N;i++){
+  const d=field[(i/W)|0][i%W],ch=grad[Math.floor(clamp(d,0,.92)*(grad.length-1))];
+  let col=getColor(d);
+  if(active&&d>=.08){let best=-1,kbest=0;for(let k=0;k<P;k++){let a=pigment[i*P+k];if(a>best){best=a;kbest=k;}}
+   // Dominant contribution, not averaged RGB. Keep density palette primary.
+   if(kbest>=7&&best>d*.37)col=palette[kbest];
+   else if(best>d*.60&&Math.abs(kbest-baseIndex(d))<=1)col=palette[kbest];
+  }
+  if(shown[i]!==ch){spans[i].textContent=ch;shown[i]=ch;}
+  if(shownColor[i]!==col){spans[i].style.color=col;shownColor[i]=col;}
+ }
+ nodeInfoDiv.textContent='🌀 CSOMÓ: '+nodeCount;
+}
+function impulse(x,y,power,r){for(let j=Math.max(0,Math.floor(y-r));j<=Math.min(H-1,Math.ceil(y+r));j++)for(let i=Math.max(0,Math.floor(x-r));i<=Math.min(W-1,Math.ceil(x+r));i++){let dist=Math.hypot(i-x,j-y);if(dist>=r)continue;let n=j*W+i,old=field[j][i],d=Math.min(.92,old+(1-dist/r)*power);field[j][i]=d;pigment[n*P+baseIndex(d)]+=d-old;}}
+function resetField(){for(const r of field)r.fill(0);for(const a of [pigment,staged,deltaPig,velX,velY,crystal,newCrystal])a.fill(0);for(const k in weights)weights[k]=0;for(const k in audioFeatures)audioFeatures[k]=0;simTime=0;tick=0;flowPhase=0;lastEnergy=0;beat=0;currentFreq=0;beatWait=0;slowRms=0;prevSpec?.fill(0);law_claude_neural._pulses=null;law_claude_neural._lastT=-999;law_claude_neural._serial=0;impulse(W/2,H/2,.2,6);}
+
+let audioContext=null,analyser=null,mediaSource=null,audioURL=null,trackLabel='',freqData=null,pcm=null,prevSpec=null;
+let slowRms=0,beatWait=0;
+function ensureAudioGraph(){if(audioContext)return;const AC=window.AudioContext||window.webkitAudioContext;audioContext=new AC();analyser=audioContext.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=.20;freqData=new Float32Array(analyser.frequencyBinCount);pcm=new Float32Array(analyser.fftSize);prevSpec=new Float32Array(analyser.frequencyBinCount);mediaSource=audioContext.createMediaElementSource(audioEl);mediaSource.connect(analyser);analyser.connect(audioContext.destination);}
+function syncPlayButton(){playBtn.disabled=!audioURL;playBtn.textContent=audioEl.paused?'▶ PLAY':'⏸ PAUSE';}
+async function playMusic(){if(!audioURL)return;try{ensureAudioGraph();await Promise.all([audioContext.resume(),audioEl.play()]);trackName.textContent='🌊 '+trackLabel;}catch(e){trackName.textContent='▶ PLAY / AUDIO ERROR';console.warn(e);}syncPlayButton();}
+function updateAudioAndPatterns(){
+ const a=audioFeatures,active=analyser&&audioContext.state==='running'&&!audioEl.paused&&!audioEl.ended;
+ let b=0,m=0,h=0,e=0,f=0,on=0,stable=0,dy=0,hz=0;
+ beatWait=Math.max(0,beatWait-DT);beat*=.86;
+ if(active){
+  analyser.getFloatTimeDomainData(pcm);let power=0;for(const v of pcm)power+=v*v;const rms=Math.sqrt(power/pcm.length);
+  // soft compression of real RMS, not the average of saturated 8-bit FFT bins.
+  e=rms/(rms+.12);slowRms+= (rms-slowRms)*.045;
+  analyser.getFloatFrequencyData(freqData);const band=[0,0,0],count=[0,0,0];let peak=-Infinity,idx=0,flux=0,fluxCount=0;const fs=audioContext.sampleRate/analyser.fftSize;
+  for(let i=1;i<freqData.length;i++){
+   const fr=i*fs;if(fr<25||fr>12000)continue;
+   const db=freqData[i],amp=Number.isFinite(db)?Math.pow(10,db/20):0,k=fr<250?0:fr<2000?1:2;
+   band[k]+=amp*amp;count[k]++;const logAmp=Math.log1p(amp*60);flux+=Math.max(0,logAmp-prevSpec[i]);fluxCount++;prevSpec[i]=logAmp;
+   if(db>peak){peak=db;idx=i;}
+  }
+  const total=band[0]+band[1]+band[2];
+  // Band shares and magnitude both matter; no fixed maxed-out band normalization.
+  [b,m,h]=band.map(v=>total>1e-10?Math.sqrt(v/total)*Math.min(.96,e*1.30):0);
+  f=clamp(flux/Math.max(1,fluxCount)*9);on=clamp((rms-slowRms)/(slowRms+.035)*.7+f*.8);
+  dy=clamp(Math.abs(e-a.energy)*3+f*2);stable=e*clamp(1-dy*2);
+  if(rms>.009&&peak>-75&&idx>0){let l=freqData[idx-1],c=freqData[idx],r=freqData[idx+1];let off=Number.isFinite(l+r+c)?clamp(.5*(l-r)/(l-2*c+r||1),-.5,.5):0;hz=(idx+off)*fs;}
+  if(rms>.018&&on>.19&&beatWait===0){beat=clamp(on*1.35,.20,1);beatWait=.16;impulse(W/2,H/2,.10+.09*beat,5);}
+ }else{prevSpec?.fill(0);slowRms*=.9;}
+ const smooth=(x,y,k)=>x+(y-x)*k;
+ a.bass=smooth(a.bass,b,.40);a.mid=smooth(a.mid,m,.40);a.high=smooth(a.high,h,.40);a.energy=smooth(a.energy,e,.35);a.flux=smooth(a.flux,f,.36);a.onset=on;a.beatPulse=beat;a.sustain=smooth(a.sustain,stable,.018);a.dynamics=smooth(a.dynamics,dy,.26);
+ // Preserve the original frequency-to-Chladni relation with a short smoothing time.
+ currentFreq=hz>0?smooth(currentFreq||hz,hz,.48):0;lastEnergy=smooth(lastEnergy,e,.30);flowPhase=(flowPhase+.03+Math.min(3000,currentFreq)/2000)%(Math.PI*2);
+ freqInfo.textContent='⚡ '+Math.round(currentFreq)+' Hz';
+}
+document.getElementById('audio-file').addEventListener('change',e=>{const file=e.target.files[0];if(!file)return;audioEl.pause();if(audioURL)URL.revokeObjectURL(audioURL);audioURL=URL.createObjectURL(file);audioEl.src=audioURL;trackLabel=file.name.substring(0,20);e.target.value='';resetField();playMusic();});
+playBtn.addEventListener('click',()=>audioEl.paused?playMusic():audioEl.pause());
+for(const event of ['play','pause','ended','emptied'])audioEl.addEventListener(event,syncPlayButton);
+audioEl.addEventListener('error',()=>{trackName.textContent='AUDIO FILE ERROR';syncPlayButton();});
+document.getElementById('reset-btn').addEventListener('click',()=>{resetField();if(audioURL)audioEl.currentTime=0;});
+canvas.addEventListener('click',e=>{const r=canvas.getBoundingClientRect(),s=spans[0].getBoundingClientRect(),last=spans[N-1].getBoundingClientRect();const x=(e.clientX-s.left)/(last.right-s.left)*W,y=(e.clientY-s.top)/(last.bottom-s.top)*H;if(x>=0&&x<W&&y>=0&&y<H)impulse(x,y,.5,6);});
+let previous=null,acc=0;
+function animate(now){if(previous===null)previous=now;acc+=Math.min(.10,(now-previous)/1000);previous=now;let n=0;while(acc>=DT&&n<6){updateAudioAndPatterns();updateField();acc-=DT;n++;}if(n)draw();requestAnimationFrame(animate);}
+resetField();draw();requestAnimationFrame(animate);
+
+</script>
+</body>
+</html>
