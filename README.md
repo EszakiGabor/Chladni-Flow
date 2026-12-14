@@ -1,3 +1,5 @@
+
+
 # Chladni Flow
 
 **Where sound becomes living geometry.**
@@ -72,9 +74,11 @@ Audio is processed locally in the browser. No installation or server is required
 
 ```text
 Chladni-Flow/
-├── index.html    # Self-contained application
-├── README.md     # Project documentation
-└── LICENSE       # MIT License
+├── index.html
+├── README.md
+├── LICENSE
+└── gif/
+    └── demo.gif
 ```
 
 ## Development status
