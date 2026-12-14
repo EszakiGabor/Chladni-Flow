@@ -1,4 +1,4 @@
-
+<img src="gif/demo.gif" width="300">
 
 # Chladni Flow
 
