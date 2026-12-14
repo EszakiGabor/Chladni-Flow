@@ -1,14 +1,10 @@
 
-
+<p align="center">
+  <img src="./gif/demo.gif" width="360" height="640" alt="Chladni Flow Demo">
+</p>
 
 
 # Chladni Flow
-
-
-<p align="center">
-  <img src="gif/demo.gif" alt="Chladni Flow Demo" width="300">
-</p>
-
 
 
 **Where sound becomes living geometry.**
